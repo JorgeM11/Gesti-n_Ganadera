@@ -57,12 +57,12 @@ export default function ManualAddModal({
     }
   }, [isOpen, activeTab]);
 
-  // Sugerencias de animales según la pestaña y el input (exclusivas de esta finca y máximo 10)
-  const suggestions = useMemo(() => {
+  // Sugerencias de animales según la pestaña y el input (exclusivas de esta finca, sin los ya presentes y máximo 10)
+  const { suggestions, alreadyPresentMatchesCount } = useMemo(() => {
     const query = normalizeText(inputValue);
-    if (!query) return [];
+    if (!query) return { suggestions: [], alreadyPresentMatchesCount: 0 };
 
-    return allAnimals.filter(animal => {
+    const matchingAnimals = allAnimals.filter(animal => {
       // Regla: No sugerir animales inactivos
       if (animal.status === 'Inactivo') return false;
 
@@ -79,30 +79,39 @@ export default function ManualAddModal({
         return normalizeText(animal.name).includes(query);
       }
       return false;
-    })
-    .sort((a, b) => {
-      if (activeTab === 'arete') {
-        const aExact = normalizeText(a.number) === query;
-        const bExact = normalizeText(b.number) === query;
-        if (aExact && !bExact) return -1;
-        if (!aExact && bExact) return 1;
+    });
+
+    let alreadyPresentCount = 0;
+    const pendingAnimals = [];
+
+    for (const animal of matchingAnimals) {
+      if (presentAnimalIds.has(animal.id)) {
+        alreadyPresentCount++;
+      } else {
+        pendingAnimals.push(animal);
       }
-      if (activeTab === 'chip') {
-        const aExact = a.chip_number === query;
-        const bExact = b.chip_number === query;
-        if (aExact && !bExact) return -1;
-        if (!aExact && bExact) return 1;
-      }
-      if (activeTab === 'name') {
-        const aExact = normalizeText(a.name) === query;
-        const bExact = normalizeText(b.name) === query;
-        if (aExact && !bExact) return -1;
-        if (!aExact && bExact) return 1;
-      }
+    }
+
+    const isExactFieldMatch = (animal) => {
+      if (activeTab === 'arete') return normalizeText(animal.number) === query;
+      if (activeTab === 'chip') return animal.chip_number === query;
+      if (activeTab === 'name') return normalizeText(animal.name) === query;
+      return false;
+    };
+
+    pendingAnimals.sort((a, b) => {
+      const aExact = isExactFieldMatch(a);
+      const bExact = isExactFieldMatch(b);
+      if (aExact && !bExact) return -1;
+      if (!aExact && bExact) return 1;
       return 0;
-    })
-    .slice(0, 10); // Máximo 10 sugerencias priorizando coincidencias exactas
-  }, [allAnimals, activeTab, inputValue, farmId]);
+    });
+
+    return {
+      suggestions: pendingAnimals.slice(0, 10), // Máximo 10 sugerencias priorizando coincidencias exactas
+      alreadyPresentMatchesCount: alreadyPresentCount
+    };
+  }, [allAnimals, activeTab, inputValue, farmId, presentAnimalIds]);
 
   if (!isOpen) return null;
 
@@ -148,42 +157,36 @@ export default function ManualAddModal({
 
     let animalToRegister = selectedAnimal;
 
-    // Si estamos en la pestaña arete y no se seleccionó previamente un animal de la lista:
-    if (activeTab === 'arete' && !animalToRegister && clean) {
+    // Si estamos en arete o nombre y no se seleccionó previamente un animal de la lista:
+    if ((activeTab === 'arete' || activeTab === 'name') && !animalToRegister && clean) {
       const query = normalizeText(clean);
+      const fieldKey = activeTab === 'arete' ? 'number' : 'name';
       const exactMatches = allAnimals.filter(a =>
         a.status !== 'Inactivo' &&
         (!farmId || a.farm_id === farmId) &&
-        normalizeText(a.number) === query
+        normalizeText(a[fieldKey]) === query
       );
+      const pendingMatches = exactMatches.filter(a => !presentAnimalIds.has(a.id));
+      const refText = activeTab === 'arete' ? `el número #${clean}` : `el nombre "${clean}"`;
 
-      if (exactMatches.length === 1) {
-        // Si solo hay un animal con ese número, lo seleccionamos automáticamente
-        animalToRegister = exactMatches[0];
-      } else if (exactMatches.length >= 2) {
-        // Si son 2 o más, no registrar a ciegas y exigir que el usuario seleccione 1
+      if (pendingMatches.length === 1) {
+        // Si solo hay un animal pendiente con esa coincidencia exacta, lo seleccionamos automáticamente
+        animalToRegister = pendingMatches[0];
+      } else if (pendingMatches.length >= 2) {
+        // Si son 2 o más pendientes, exigir que el usuario seleccione 1 de la lista
         playErrorBeep();
-        setError(`Hay ${exactMatches.length} animales con el número #${clean}. Debe seleccionar 1 de la lista.`);
+        setError(`Hay ${pendingMatches.length} animales pendientes con ${refText}. Debe seleccionar 1 de la lista.`);
         return;
-      }
-    }
-
-    // Si estamos en la pestaña nombre y no se seleccionó previamente un animal de la lista:
-    if (activeTab === 'name' && !animalToRegister && clean) {
-      const query = normalizeText(clean);
-      const exactMatches = allAnimals.filter(a =>
-        a.status !== 'Inactivo' &&
-        (!farmId || a.farm_id === farmId) &&
-        normalizeText(a.name) === query
-      );
-
-      if (exactMatches.length === 1) {
-        // Si solo hay un animal con ese nombre, lo seleccionamos automáticamente
-        animalToRegister = exactMatches[0];
-      } else if (exactMatches.length >= 2) {
-        // Si son 2 o más con el mismo nombre, avisar que debe seleccionar 1 de ellos
+      } else if (exactMatches.length > 0) {
         playErrorBeep();
-        setError(`Hay ${exactMatches.length} animales con el nombre "${clean}". Debe seleccionar 1 de la lista.`);
+        const singleDesc = activeTab === 'arete'
+          ? `Arete #${exactMatches[0].number}`
+          : `"${exactMatches[0].name}"`;
+        setError(
+          exactMatches.length === 1
+            ? `El animal ${singleDesc} ya está registrado en este evento.`
+            : `Todos los animales registrados con ${refText} ya están en este evento.`
+        );
         return;
       }
     }
@@ -494,7 +497,6 @@ export default function ManualAddModal({
                 </p>
                 <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
                   {suggestions.map(animal => {
-                    const isAlreadyInVaq = presentAnimalIds.has(animal.id);
                     const ownerName = animal.owner_id ? ownersById.get(animal.owner_id) : null;
                     const isFemale = animal.sex === 'Hembra';
 
@@ -502,13 +504,8 @@ export default function ManualAddModal({
                       <button
                         key={animal.id}
                         type="button"
-                        disabled={isAlreadyInVaq}
                         onClick={() => handleSelectAnimal(animal)}
-                        className={`w-full p-2.5 rounded-xl border text-left flex items-center justify-between transition-all cursor-pointer ${
-                          isAlreadyInVaq
-                            ? 'bg-neutral-100 border-neutral-200 opacity-60 cursor-not-allowed'
-                            : 'bg-white border-neutral-200 hover:border-[#1B4820] hover:bg-neutral-50'
-                        }`}
+                        className="w-full p-2.5 rounded-xl border text-left flex items-center justify-between transition-all cursor-pointer bg-white border-neutral-200 hover:border-[#1B4820] hover:bg-neutral-50"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
                           {activeTab === 'chip' ? (
@@ -559,15 +556,9 @@ export default function ManualAddModal({
                         </div>
 
                         <div className="shrink-0 ml-2">
-                          {isAlreadyInVaq ? (
-                            <span className="text-[10px] font-bold text-amber-700 bg-amber-100 px-2 py-0.5 rounded-md">
-                              Ya en Evento
-                            </span>
-                          ) : (
-                            <span className="text-xs font-bold text-[#1B4820]">
-                              Seleccionar
-                            </span>
-                          )}
+                          <span className="text-xs font-bold text-[#1B4820]">
+                            Seleccionar
+                          </span>
                         </div>
                       </button>
                     );
@@ -576,16 +567,26 @@ export default function ManualAddModal({
               </div>
             )}
 
-            {/* Aviso si no hay coincidencia en sistema */}
+            {/* Aviso si no hay coincidencia pendiente en sistema */}
             {!selectedAnimal && inputValue.trim().length > 0 && suggestions.length === 0 && (
-              <div className="p-3 bg-neutral-50 border border-neutral-200 rounded-2xl">
-                <p className="text-xs font-bold text-neutral-700">
-                  El código <span className="font-black text-[#1B4820]">"{inputValue.trim()}"</span> no pertenece a ningún animal registrado.
-                </p>
-                <p className="text-[11px] font-medium text-neutral-500 mt-0.5">
-                  Se registrará como <span className="font-bold text-rose-700">No Registrado en Sistema</span> para que puedas completar sus datos al finalizar.
-                </p>
-              </div>
+              alreadyPresentMatchesCount > 0 ? (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl">
+                  <p className="text-xs font-bold text-amber-800">
+                    {alreadyPresentMatchesCount === 1
+                      ? `El animal coincidente con "${inputValue.trim()}" ya está registrado en este evento.`
+                      : `Los ${alreadyPresentMatchesCount} animales coincidentes con "${inputValue.trim()}" ya están registrados en este evento.`}
+                  </p>
+                </div>
+              ) : (
+                <div className="p-3 bg-neutral-50 border border-neutral-200 rounded-2xl">
+                  <p className="text-xs font-bold text-neutral-700">
+                    El código <span className="font-black text-[#1B4820]">"{inputValue.trim()}"</span> no pertenece a ningún animal registrado.
+                  </p>
+                  <p className="text-[11px] font-medium text-neutral-500 mt-0.5">
+                    Se registrará como <span className="font-bold text-rose-700">No Registrado en Sistema</span> para que puedas completar sus datos al finalizar.
+                  </p>
+                </div>
+              )
             )}
           </div>
 
